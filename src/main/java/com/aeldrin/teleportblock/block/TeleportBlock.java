@@ -9,9 +9,12 @@ import com.aeldrin.teleportblock.advancement.LinkTrigger;
 import com.aeldrin.teleportblock.advancement.TeleportTrigger;
 import com.aeldrin.teleportblock.block.entity.TeleportBlockEntity;
 import com.aeldrin.teleportblock.compat.ftbchunks.FTBChunksCompat;
+import com.aeldrin.teleportblock.compat.ftbteams.FTBTeamsCompat;
 import com.aeldrin.teleportblock.compat.opac.OpenPACCompat;
 import com.aeldrin.teleportblock.compat.sable.SableCompat;
 import com.aeldrin.teleportblock.compat.waystones.WaystoneCompat;
+import com.aeldrin.teleportblock.hub.HubManager;
+import com.aeldrin.teleportblock.hub.HubStructure;
 import com.mojang.serialization.MapCodec;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -28,9 +31,13 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Leashable;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.entity.projectile.ThrownEnderpearl;
+import net.minecraft.world.entity.vehicle.Boat;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.BlockGetter;
@@ -49,6 +56,8 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.StateDefinition;
 import net.minecraft.world.level.block.state.properties.BooleanProperty;
 import net.minecraft.world.level.block.state.properties.IntegerProperty;
+import net.minecraft.world.level.portal.DimensionTransition;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.CollisionContext;
@@ -57,7 +66,9 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 import net.neoforged.fml.ModList;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -110,7 +121,11 @@ public class TeleportBlock extends BaseEntityBlock {
         Map<LinkKey, Long> perLink = COOLDOWNS.get(playerId);
         if (perLink == null) return false;
         Long last = perLink.get(key);
-        return last != null && now - last < cooldownTicks;
+        // Fix 2.3: отметка "из будущего" (last > now) - игрок вышел из одного мира одиночной игры
+        // и зашёл в другой, где игровое время меньше: статические карты живут, пока жив процесс.
+        // Раньше now - last было отрицательным, и кулдаун не истекал, пока время нового мира не
+        // догонит старое (могли быть часы). Такую отметку считаем устаревшей.
+        return last != null && last <= now && now - last < cooldownTicks;
     }
 
     // Безопасен для вызова и без предварительной проверки isOnCooldown -
@@ -136,6 +151,35 @@ public class TeleportBlock extends BaseEntityBlock {
         COOLDOWNS.computeIfAbsent(playerId, id -> new HashMap<>()).put(key, now);
     }
 
+    // === Повтор неудачного пассивного телепорта (2.3) ===
+    // stepOn приходит каждый тик, пока игрок стоит на пассивном блоке. Если телепорт не удался
+    // (над партнёром нет места, опасность, приват, не хватает опыта, связь приватная), до 2.3 он
+    // повторялся КАЖДЫЙ тик: каждый раз заново проверялась ссылка (getBlockEntity у партнёра мог
+    // каждый тик грузить его чанк), считалось расстояние и т.д. Теперь после неудачи следующая
+    // попытка - не раньше чем через секунду. Заодно игрок раз в секунду видит причину в строке
+    // действий (раньше пассивный режим молчал, и было непонятно, почему ничего не происходит).
+    // Хранится момент, с которого можно пробовать снова. Отдельно от COOLDOWNS: там хранится
+    // момент последнего телепорта, и его делят клик, жемчуг и пассивный режим.
+    private static final long PASSIVE_RETRY_TICKS = 20;
+    private static final Map<UUID, Map<LinkKey, Long>> PASSIVE_RETRY = new HashMap<>();
+
+    private static boolean isWaitingRetry(UUID playerId, LinkKey key, long now) {
+        Map<LinkKey, Long> perLink = PASSIVE_RETRY.get(playerId);
+        if (perLink == null) return false;
+        Long readyAt = perLink.get(key);
+        // readyAt - now > PASSIVE_RETRY_TICKS - отметка из другого мира одиночной игры (см. isOnCooldown)
+        return readyAt != null && now < readyAt && readyAt - now <= PASSIVE_RETRY_TICKS;
+    }
+
+    private static void setRetry(UUID playerId, LinkKey key, long now) {
+        PASSIVE_RETRY.computeIfAbsent(playerId, id -> new HashMap<>()).put(key, now + PASSIVE_RETRY_TICKS);
+    }
+
+    private static void clearRetry(UUID playerId, LinkKey key) {
+        Map<LinkKey, Long> perLink = PASSIVE_RETRY.get(playerId);
+        if (perLink != null) perLink.remove(key);
+    }
+
     // Выходной уровень редстайн-сигнала (0-15), приходит от связанного блока (см. neighborChanged)
     public static final IntegerProperty POWER = IntegerProperty.create("power", 0, 15);
 
@@ -143,9 +187,15 @@ public class TeleportBlock extends BaseEntityBlock {
     // Свойство общее для пары блоков (синхронизируется на обоих концах, см. togglePassiveMode).
     public static final BooleanProperty PASSIVE = BooleanProperty.create("passive");
 
+    // Собранный хаб (2.3): вокруг блока стоит структура из плачущего обсидиана (HubStructure).
+    // Свойство блока, а не поле block entity: по нему выбирается модель с ускоренной анимацией,
+    // и клиент узнаёт о хабе без отдельной синхронизации. Ставится и снимается только
+    // updateHubState (периодическая проверка структуры).
+    public static final BooleanProperty HUB = BooleanProperty.create("hub");
+
     public TeleportBlock(BlockBehaviour.Properties properties) {
         super(properties);
-        registerDefaultState(this.stateDefinition.any().setValue(POWER, 0).setValue(PASSIVE, false));
+        registerDefaultState(this.stateDefinition.any().setValue(POWER, 0).setValue(PASSIVE, false).setValue(HUB, false));
     }
 
     @Override
@@ -155,7 +205,7 @@ public class TeleportBlock extends BaseEntityBlock {
 
     @Override
     protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
-        builder.add(POWER, PASSIVE);
+        builder.add(POWER, PASSIVE, HUB);
     }
 
     @Override
@@ -170,13 +220,13 @@ public class TeleportBlock extends BaseEntityBlock {
 
     // Визуальные эффекты блока (частицы, гудение, след к партнёру) с 2.2 живут в клиентском
     // тикере block entity - TeleportBlockEntity.clientTick. Там же объяснено, почему не animateTick.
-    // На сервере тикера нет: эффекты чисто клиентские.
+    // Серверный тикер (2.3) - только периодическая проверка структуры хаба (раз в 2 секунды).
     @Nullable
     @Override
     public <T extends BlockEntity> BlockEntityTicker<T> getTicker(Level level, BlockState state, BlockEntityType<T> type) {
         return level.isClientSide()
                 ? createTickerHelper(type, ModBlockEntities.TELEPORT_BLOCK_ENTITY.get(), TeleportBlockEntity::clientTick)
-                : null;
+                : createTickerHelper(type, ModBlockEntities.TELEPORT_BLOCK_ENTITY.get(), TeleportBlockEntity::serverTick);
     }
 
     public static boolean hasPendingLink(UUID playerId) {
@@ -293,6 +343,19 @@ public class TeleportBlock extends BaseEntityBlock {
         PENDING_LINKS.remove(playerId);
         COOLDOWNS.remove(playerId);
         ARRIVALS.remove(playerId);
+        PASSIVE_RETRY.remove(playerId);
+        HubManager.clearPlayer(playerId);
+    }
+
+    // Fix 2.3: вызывается при остановке сервера (ModEventHandlers.onServerStopped). В одиночной
+    // игре статические карты переживали выход из мира: незавершённая линковка или отметка
+    // прибытия из одного мира срабатывала в другом, если у блоков совпадали координаты.
+    public static void clearAllData() {
+        PENDING_LINKS.clear();
+        COOLDOWNS.clear();
+        ARRIVALS.clear();
+        PASSIVE_RETRY.clear();
+        HubManager.clearAll();
     }
 
     // Вызывается каждый тик для каждого игрока (ModEventHandlers.onPlayerTick). Для игроков
@@ -395,6 +458,7 @@ public class TeleportBlock extends BaseEntityBlock {
         be.setTarget(null);
         be.setLinkColor(-1);
         be.setOwner(null);
+        be.setPrivate(false);
         resetLinkState(level, pos);
     }
 
@@ -414,6 +478,379 @@ public class TeleportBlock extends BaseEntityBlock {
         if (canModify(player, be)) return true;
         TeleportMessages.actionBar(player, "teleportblock.message.not_owner");
         return false;
+    }
+
+    // === Приватная связь (2.3) ===
+    // Владелец может сделать свою пару приватной: ПКМ крюком для растяжки по блоку (без Shift -
+    // со Shift предмет обрабатывается раньше блока и крюк просто поставился бы на блок).
+    // Пользоваться приватной парой могут: владелец, его команда FTB Teams, его пати Open Parties
+    // and Claims и операторы сервера. Остальные получают отказ при клике, в пассивном режиме и
+    // при броске жемчуга. Это отдельная настройка пары, а не опция конфига: на одном сервере
+    // нужны и общие станции, и личные.
+    // Без владельца (связь до 2.1) пара не может быть приватной: canUse разрешает всем. Поэтому
+    // первый, кто включает приватность у пары без владельца, становится её владельцем.
+
+    public static boolean canUse(Player player, TeleportBlockEntity be) {
+        return canUse(player, be.isPrivate(), be.getOwner());
+    }
+
+    // То же по отдельным данным (2.3): хаб хранит приватность и владельца своих линков копией,
+    // чтобы скрывать чужие приватные линки из списка выбора без загрузки их чанков
+    public static boolean canUse(Player player, boolean isPrivate, @Nullable UUID owner) {
+        if (!isPrivate) return true;
+        if (owner == null || owner.equals(player.getUUID()) || player.hasPermissions(2)) return true;
+        return isTeammate(player, owner);
+    }
+
+    // Команда и пати проверяются только если соответствующий мод установлен: классы совместимости
+    // ссылаются на их API и без мода не загрузились бы.
+    private static boolean isTeammate(Player player, UUID owner) {
+        if (!(player instanceof ServerPlayer serverPlayer)) return false;
+        if (ModList.get().isLoaded("ftbteams") && FTBTeamsCompat.areTeammates(player.getUUID(), owner)) {
+            return true;
+        }
+        return ModList.get().isLoaded("openpartiesandclaims")
+                && OpenPACCompat.areInSameParty(serverPlayer.getServer(), player.getUUID(), owner);
+    }
+
+    public static void togglePrivate(Level level, BlockPos pos, Player player, TeleportBlockEntity be) {
+        // Как и в togglePassiveMode: забытая незавершённая линковка не должна доиграться позже
+        PENDING_LINKS.remove(player.getUUID());
+
+        // Хаб (2.3) тоже можно сделать приватным - целиком: войти в него и выбрать линк смогут
+        // только владелец, его команда/пати и операторы
+        if (be.getTarget() == null && be.getWaystoneTarget() == null && !be.isHubCenter()) {
+            TeleportMessages.actionBar(player, "teleportblock.message.not_linked");
+            return;
+        }
+        // Приватность меняет только владелец (или оператор) - независимо от опции owner_only
+        UUID owner = be.getOwner();
+        if (owner != null && !owner.equals(player.getUUID()) && !player.hasPermissions(2)) {
+            TeleportMessages.actionBar(player, "teleportblock.message.not_owner");
+            return;
+        }
+        // Флаг общий для пары: партнёр на выгруженном корабле - отказ, а не рассинхрон
+        if (be.getTarget() != null && !be.canAccessPartner()) {
+            TeleportMessages.actionBar(player, "teleportblock.message.target_unloaded");
+            return;
+        }
+
+        boolean newPrivate = !be.isPrivate();
+        UUID newOwner = owner != null ? owner : player.getUUID();
+        be.forPair(block -> {
+            block.setOwner(newOwner);
+            block.setPrivate(newPrivate);
+        });
+        // Линк хаба (2.3): у хаба копия его приватности - обновляем, чтобы список выбора был верным
+        HubManager.refreshSpokeOfPartner(level, pos, be);
+
+        level.playSound(null, pos, newPrivate ? SoundEvents.IRON_TRAPDOOR_CLOSE : SoundEvents.IRON_TRAPDOOR_OPEN,
+                SoundSource.BLOCKS, 1.0f, 1.0f);
+        TeleportMessages.actionBar(player, newPrivate ? "teleportblock.message.private_enabled" : "teleportblock.message.private_disabled");
+    }
+
+    // === Транспорт и животные на поводке (2.3, опция teleport_mounts) ===
+    // Вместе с игроком переносится то, на чём он сидит (лошадь, свинья, верблюд, лодка...), его
+    // не-игроки-попутчики на том же транспорте (например житель в лодке) и животные на его поводках.
+    // Другие игроки с собой никогда не берутся: если на транспорте сидит ещё один игрок, телепорт
+    // отклоняется (как раньше - "спешьтесь"). Транспорт - только живое существо или лодка: сиденья
+    // других модов (Create и т.п.) - это служебные сущности механизмов, их переносить нельзя.
+
+    // Поводок в ванилле рвётся на 10 блоках - ищем с запасом
+    private static final double LEASH_SEARCH_RADIUS = 12.0;
+    // Защита от "стада на поводках": дальше 16 животных не переносим, остальные остаются
+    private static final int MAX_LEASHED = 16;
+
+    private static boolean isTeleportableMount(Entity vehicle, ServerPlayer player) {
+        if (vehicle == player || vehicle instanceof Player) return false;
+        if (!(vehicle instanceof LivingEntity) && !(vehicle instanceof Boat)) return false;
+        // Игрок должен сидеть прямо на корневом транспорте (а не на ком-то, кто сидит на нём)
+        if (!vehicle.getPassengers().contains(player)) return false;
+        for (Entity passenger : vehicle.getPassengers()) {
+            if (passenger != player && (passenger instanceof Player || passenger.isVehicle())) return false;
+        }
+        return true;
+    }
+
+    // Хватит ли места транспорту и сидящему на нём игроку в точке прибытия. Обычная проверка
+    // "2 блока над партнёром" рассчитана на одного игрока, а лошадь шире блока, верблюд выше.
+    private static boolean mountFits(Level targetLevel, Entity vehicle, ServerPlayer player, Vec3 at) {
+        if (!entityFits(targetLevel, vehicle, at)) return false;
+        double riderOffset = player.getY() - vehicle.getY();
+        AABB riderBox = player.getDimensions(player.getPose()).makeBoundingBox(at.add(0, riderOffset, 0));
+        return targetLevel.noCollision(player, riderBox);
+    }
+
+    private static boolean entityFits(Level targetLevel, Entity entity, Vec3 at) {
+        AABB box = entity.getDimensions(entity.getPose()).makeBoundingBox(at);
+        return targetLevel.noCollision(entity, box);
+    }
+
+    private static List<Entity> findLeashed(ServerPlayer player, @Nullable Entity vehicle) {
+        List<Entity> found = player.level().getEntities(player, player.getBoundingBox().inflate(LEASH_SEARCH_RADIUS),
+                entity -> entity instanceof Leashable leashable && leashable.getLeashHolder() == player
+                        && entity != vehicle && !entity.isPassenger() && !entity.isVehicle());
+        return found.size() > MAX_LEASHED ? new ArrayList<>(found.subList(0, MAX_LEASHED)) : found;
+    }
+
+    // Перенос сущности в точку: в том же мире - обычный teleportTo, в другой мир - changeDimension
+    // (создаёт копию сущности в новом мире; инвентарь лодки с сундуком или осла при этом не
+    // выпадает). null - перенос отменён (событием другого мода).
+    private static @Nullable Entity moveEntity(Entity entity, Level targetLevel, Vec3 at) {
+        if (entity.level() == targetLevel) {
+            entity.teleportTo(at.x, at.y, at.z);
+            return entity;
+        }
+        if (!(targetLevel instanceof ServerLevel targetServerLevel)) return null;
+        return entity.changeDimension(new DimensionTransition(targetServerLevel, at, Vec3.ZERO,
+                entity.getYRot(), entity.getXRot(), DimensionTransition.DO_NOTHING));
+    }
+
+    // Игрок уже перенесён - переносим транспорт с попутчиками и животных, и собираем всё обратно:
+    // игрок и попутчики снова садятся, поводки снова цепляются к игроку. Каждый переносится сам
+    // по себе (а не транспорт вместе с седоками): так перенос одинаково надёжен в одном мире и
+    // между мирами, и клиент игрока не спорит с сервером о позиции лошади, которой он управляет.
+    // Животное, которому не хватило места или чей перенос отменён, остаётся на месте, а поводок
+    // выпадает предметом рядом с ним - как в ванилле, когда поводок рвётся на расстоянии. Снова
+    // цеплять его к уже улетевшему (возможно, в другое измерение) игроку нельзя: клиенты рядом с
+    // животным получили бы связь с сущностью из чужого мира.
+    private static void bringCompanions(ServerPlayer player, Level targetLevel, Vec3 at,
+                                        @Nullable Entity vehicle, List<Entity> riders, List<Entity> leashed) {
+        // Место для животных проверяется ДО переноса лодки: лодка - твёрдая сущность, и животное,
+        // проверенное уже после неё, "не поместилось" бы в точку, где стоит лодка
+        boolean[] leashedFits = new boolean[leashed.size()];
+        for (int i = 0; i < leashed.size(); i++) {
+            leashedFits[i] = entityFits(targetLevel, leashed.get(i), at);
+        }
+
+        if (vehicle != null) {
+            Entity movedVehicle = moveEntity(vehicle, targetLevel, at);
+            if (movedVehicle != null) {
+                for (Entity rider : riders) {
+                    Entity movedRider = rider == player ? player : moveEntity(rider, targetLevel, at);
+                    if (movedRider != null) {
+                        movedRider.startRiding(movedVehicle, true);
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < leashed.size(); i++) {
+            Entity entity = leashed.get(i);
+            Entity moved = leashedFits[i] ? moveEntity(entity, targetLevel, at) : null;
+            if (moved != null) {
+                ((Leashable) moved).setLeashedTo(player, true);
+            } else if (entity.isAlive()) {
+                // Поводок с животного уже снят (dropLeash без предмета в doTeleport), поэтому
+                // сам предмет выбрасываем здесь - так же, как это делает ванильный dropLeash
+                entity.spawnAtLocation(Items.LEAD);
+            }
+        }
+    }
+
+    // Телепорт между мирами отменён уже после того, как всех сняли с транспорта и поводков -
+    // возвращаем как было
+    private static void restoreCompanions(ServerPlayer player, @Nullable Entity vehicle,
+                                          List<Entity> riders, List<Entity> leashed) {
+        if (vehicle != null && vehicle.isAlive()) {
+            for (Entity rider : riders) {
+                if (rider.isAlive()) rider.startRiding(vehicle, true);
+            }
+        }
+        for (Entity entity : leashed) {
+            if (entity.isAlive()) ((Leashable) entity).setLeashedTo(player, true);
+        }
+    }
+
+    // === Хаб (2.3) ===
+    // Хаб - центр сети в виде "звезды": к центральному блоку подключается до 6 блоков-линков,
+    // и любой переход идёт через центр. Структура - HubStructure (66 плачущего обсидиана вокруг).
+    //   - Линк -> хаб: обычный телепорт блока (клик, пассивный режим, жемчуг), у линка target = центр.
+    //   - Хаб -> линк: игрок стоит на центре, через секунду выбирает линк колёсиком и подтверждает ПКМ
+    //     (HubManager + клиент HubSelectionClient). Сам центр по клику не телепортирует.
+    // Данные линков хранит центр (TeleportBlockEntity.HubSpoke). Если структура сломана, хаб
+    // выключается, но линки сохраняются и снова работают после починки.
+
+    // Выход из хаба к выбранному линку: мир линка, стоит ли он на корабле Sable (по данным на момент
+    // подключения) и куда смотреть при прилёте - ровно на выбранный линк, как повернулась камера в хабе
+    private record HubExit(Level spokeLevel, boolean onSubLevel, float yaw, float pitch) {}
+
+    // Свежая проверка структуры и обновление свойства HUB. Вызывается тикером раз в 2 секунды и
+    // перед каждым действием с хабом (вход, выбор, подключение) - решение принимается по текущему
+    // миру, а не по значению двухсекундной давности. Возвращает, собран ли хаб сейчас.
+    // Опция hubs (конфиг) выключает все хабы, линки при этом сохраняются.
+    public boolean updateHubState(Level level, BlockPos pos, BlockState state, TeleportBlockEntity be) {
+        if (!(state.getBlock() instanceof TeleportBlock)) return false;
+        boolean complete = ModConfig.get().hubs.get() && HubStructure.isComplete(level, pos);
+        if (complete == state.getValue(HUB)) return complete;
+
+        // Центр хаба никогда не бывает пассивным: сам он не телепортирует
+        BlockState newState = complete ? state.setValue(HUB, true).setValue(PASSIVE, false) : state.setValue(HUB, false);
+        level.setBlock(pos, newState, Block.UPDATE_ALL);
+
+        if (complete) {
+            convertPairToHub(level, pos, be);
+            onHubActivated(level, pos);
+        } else {
+            onHubDeactivated(level, pos);
+        }
+        return complete;
+    }
+
+    // Структуру собрали вокруг блока, у которого уже есть обычная пара: бывший партнёр становится
+    // линком №1 (его target и так указывает на этот блок). Связь с Waystone у центра снимается.
+    // Цвет пары остаётся у бывшего партнёра, поэтому из пула занятых цветов его не убираем.
+    private static void convertPairToHub(Level level, BlockPos pos, TeleportBlockEntity be) {
+        if (be.getWaystoneTarget() != null) {
+            be.setWaystoneTarget(null);
+        }
+        BlockPos partnerPos = be.getTarget();
+        if (partnerPos == null) return;
+        ResourceKey<Level> partnerDim = be.getTargetDimension() != null ? be.getTargetDimension() : level.dimension();
+        int number = be.freeSpokeNumber();
+        if (number > 0 && be.getSpoke(partnerDim, partnerPos) == null) {
+            be.putSpoke(new TeleportBlockEntity.HubSpoke(number, partnerDim, partnerPos, be.getRealTarget(),
+                    be.getLinkName(), be.getLinkColor(), be.isPrivate(), be.getOwner()));
+        }
+        be.setTarget(null);
+        be.setRealTarget(null);
+        be.setPrivate(false);
+    }
+
+    private static void onHubActivated(Level level, BlockPos pos) {
+        if (!(level instanceof ServerLevel serverLevel)) return;
+        serverLevel.playSound(null, pos, SoundEvents.BEACON_ACTIVATE, SoundSource.BLOCKS, 1.0f, 1.2f);
+        serverLevel.playSound(null, pos, SoundEvents.RESPAWN_ANCHOR_CHARGE, SoundSource.BLOCKS, 0.8f, 0.8f);
+        serverLevel.sendParticles(ParticleTypes.REVERSE_PORTAL,
+                pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5, 120, 2.0, 2.0, 2.0, 0.02);
+        // Достижение - игрокам рядом (собрать хаб может кто угодно, отдельного "автора" у него нет)
+        Vec3 center = Vec3.atCenterOf(pos);
+        for (ServerPlayer player : serverLevel.getPlayers(p -> p.distanceToSqr(center) < 16.0 * 16.0)) {
+            com.aeldrin.teleportblock.advancement.HubTrigger.INSTANCE.trigger(player);
+        }
+    }
+
+    private static void onHubDeactivated(Level level, BlockPos pos) {
+        if (!(level instanceof ServerLevel serverLevel)) return;
+        serverLevel.playSound(null, pos, SoundEvents.BEACON_DEACTIVATE, SoundSource.BLOCKS, 1.0f, 1.0f);
+        serverLevel.sendParticles(ParticleTypes.SMOKE,
+                pos.getX() + 0.5, pos.getY() + 1.0, pos.getZ() + 0.5, 20, 0.3, 0.3, 0.3, 0.01);
+    }
+
+    // Сколько обсидиана не хватает до собранного хаба (для сообщений)
+    public static int missingHubBlocks(Level level, BlockPos pos) {
+        return HubStructure.REQUIRED - HubStructure.countPresent(level, pos);
+    }
+
+    // Подключение блока к хабу: Shift+ПКМ по блоку, затем по центру хаба (или в обратном порядке).
+    // Подключаемый блок теряет прежнюю пару, получает новый цвет и нового владельца - как при обычной
+    // линковке. Номер - наименьший свободный (номера других линков не сдвигаются).
+    private InteractionResult connectSpoke(Player player, Level hubLevel, BlockPos hubPos, TeleportBlockEntity hub,
+                                           Level spokeLevel, BlockPos spokePos, TeleportBlockEntity spoke) {
+        if (!ModConfig.get().hubs.get()) {
+            TeleportMessages.actionBar(player, "teleportblock.message.hub_disabled");
+            return InteractionResult.FAIL;
+        }
+        if (!updateHubState(hubLevel, hubPos, hubLevel.getBlockState(hubPos), hub)) {
+            TeleportMessages.actionBar(player, "teleportblock.message.hub_inactive", missingHubBlocks(hubLevel, hubPos));
+            return InteractionResult.FAIL;
+        }
+        TeleportBlockEntity.HubSpoke existing = hub.getSpoke(spokeLevel.dimension(), spokePos);
+        if (existing != null) {
+            TeleportMessages.actionBar(player, "teleportblock.message.hub_already_connected", existing.number());
+            return InteractionResult.SUCCESS;
+        }
+        // Приватный хаб: подключать к нему могут только те, кто может им пользоваться
+        if (!canUse(player, hub)) {
+            TeleportMessages.actionBar(player, "teleportblock.message.private_link");
+            return InteractionResult.FAIL;
+        }
+        int number = hub.freeSpokeNumber();
+        if (number < 0) {
+            TeleportMessages.actionBar(player, "teleportblock.message.hub_full", TeleportBlockEntity.MAX_HUB_SPOKES);
+            return InteractionResult.FAIL;
+        }
+
+        unlinkOldPartner(spokeLevel, spokePos, spoke);
+
+        spoke.setTarget(hubPos, hubLevel.dimension());
+        spoke.setRealTarget(BlockPos.containing(SableCompat.toGlobalPos(hubLevel, Vec3.atCenterOf(hubPos))));
+        int color = TeleportBlockEntity.generateRandomLinkColor();
+        spoke.setLinkColor(color);
+        spoke.setOwner(player.getUUID());
+        spoke.setPrivate(false);
+
+        BlockPos realSpoke = BlockPos.containing(SableCompat.toGlobalPos(spokeLevel, Vec3.atCenterOf(spokePos)));
+        hub.putSpoke(new TeleportBlockEntity.HubSpoke(number, spokeLevel.dimension(), spokePos, realSpoke,
+                spoke.getLinkName(), color, false, player.getUUID()));
+        if (hub.getOwner() == null) {
+            hub.setOwner(player.getUUID());
+        }
+
+        hubLevel.playSound(null, hubPos, SoundEvents.END_PORTAL_FRAME_FILL, SoundSource.BLOCKS, 1.0f, 1.2f);
+        if (spokeLevel != hubLevel || !spokePos.closerThan(hubPos, 16)) {
+            spokeLevel.playSound(null, spokePos, SoundEvents.END_PORTAL_FRAME_FILL, SoundSource.BLOCKS, 1.0f, 1.2f);
+        }
+        TeleportMessages.actionBar(player, "teleportblock.message.hub_connected", number);
+        if (player instanceof ServerPlayer serverPlayer) {
+            LinkTrigger.INSTANCE.trigger(serverPlayer);
+        }
+        return InteractionResult.SUCCESS;
+    }
+
+    // Телепорт из хаба к линку с номером spoke.number() - вызывается HubManager после проверок
+    // режима выбора и пропуска. Кулдаун - тот же, что у пары "линк - хаб": только что прилетевший
+    // из линка игрок не может мгновенно улететь в него же обратно (в другие линки - может).
+    public boolean teleportFromHub(ServerLevel level, BlockPos hubPos, TeleportBlockEntity hub,
+                                   TeleportBlockEntity.HubSpoke spoke, ServerPlayer player, float yaw, float pitch) {
+        ServerLevel spokeLevel = level.getServer().getLevel(spoke.dimension());
+        if (spokeLevel == null) {
+            // Измерения линка больше нет (удалён мод) - линк мёртвый
+            hub.removeSpoke(spoke.dimension(), spoke.pos());
+            TeleportMessages.actionBar(player, "teleportblock.message.link_broken");
+            return false;
+        }
+        long cooldownTicks = ModConfig.get().cooldownSeconds.get() * 20L;
+        long now = level.getGameTime();
+        LinkKey key = LinkKey.of(posKey(level.dimension(), hubPos), posKey(spoke.dimension(), spoke.pos()));
+        if (isOnCooldown(player.getUUID(), key, cooldownTicks, now)) {
+            long remaining = remainingCooldownSeconds(player.getUUID(), key, cooldownTicks, now);
+            TeleportMessages.actionBar(player, "teleportblock.message.cooldown", remaining);
+            return false;
+        }
+        if (doTeleport(level, hubPos, spoke.pos(), hub, player, true, true,
+                new HubExit(spokeLevel, spoke.onSubLevel(), yaw, pitch))) {
+            setCooldown(player.getUUID(), key, now);
+            return true;
+        }
+        return false;
+    }
+
+    // Сломали центр хаба - все его линки остаются без пары (как партнёр при поломке обычного блока).
+    // Линк на выгруженном корабле не трогаем (не грузим плот-чанк): его мёртвая ссылка снимется
+    // при следующей попытке телепорта (валидация в doTeleport).
+    private void unlinkHubSpokes(Level level, BlockPos hubPos, TeleportBlockEntity hub) {
+        if (!(level instanceof ServerLevel serverLevel)) return;
+        for (TeleportBlockEntity.HubSpoke spoke : List.copyOf(hub.getHubSpokes())) {
+            Level spokeLevel = serverLevel.getServer().getLevel(spoke.dimension());
+            if (spokeLevel == null) continue;
+            if (spoke.onSubLevel() && !spokeLevel.isLoaded(spoke.pos())) continue;
+            if (spokeLevel.getBlockEntity(spoke.pos()) instanceof TeleportBlockEntity spokeBe
+                    && pointsBackTo(spokeBe, spokeLevel, hubPos, level)) {
+                spokeBe.setTarget(null);
+                spokeBe.setLinkColor(-1);
+                spokeBe.setOwner(null);
+                spokeBe.setPrivate(false);
+                resetLinkState(spokeLevel, spoke.pos());
+            }
+        }
+    }
+
+    // Партнёр блока - центр хаба (для пары "линк - хаб" не все правила обычной пары подходят:
+    // общий пассивный режим, реле редстоуна)
+    private static boolean isHubAt(Level level, BlockPos pos) {
+        BlockState state = level.getBlockState(pos);
+        if (state.hasProperty(HUB) && state.getValue(HUB)) return true;
+        return level.getBlockEntity(pos) instanceof TeleportBlockEntity be && be.isHubCenter();
     }
 
     // === Цена телепорта в очках опыта (2.1, опции xp_per_100_blocks / max_xp_cost) ===
@@ -466,9 +903,14 @@ public class TeleportBlock extends BaseEntityBlock {
     // Единый метод телепорта — используется кликом, пассивным stepOn, ender pearl и waystone.
     // Возвращает true если телепорт произошёл, false если отменён (нет места, опасная точка,
     // FTB Chunks, выгруженный Sable sub-level, точка за границей мира, мёртвая ссылка).
-    // showMessages=false для пассивного режима (иначе спам каждый тик) и ender pearl.
+    // showMessages=false для ender pearl. Пассивный режим с 2.3 показывает причину отказа (не чаще
+    // раза в секунду - см. PASSIVE_RETRY), до 2.3 молчал.
+    // withCompanions (2.3): брать ли с собой транспорт и животных на поводке (клик и пассивный
+    // режим - да, если включена опция teleport_mounts; жемчуг - нет, игрок летит один, как у
+    // ванильного жемчуга).
     //
     // Порядок проверок важен:
+    //   0) приватность пары и транспорт (2.3) - не трогают мир, поэтому первыми;
     //   1) sub-level guard - ДО любого getBlockState по targetPos (не грузим плот-чанк);
     //   2) граница мира;
     //   3) валидация ссылки (партнёр жив и смотрит на нас);
@@ -477,18 +919,50 @@ public class TeleportBlock extends BaseEntityBlock {
     //   6) только потом эффекты и сам телепорт.
     // С 2.2 цель может быть в другом измерении: всё, что касается точки прибытия, делается в
     // targetLevel (мир партнёра), а не в level (мир этого блока). Для Waystone targetLevel = level.
+    //
+    // Хаб (2.3): hubExit != null - телепорт из хаба к линку (be - центр хаба, targetPos - линк).
+    // Если партнёр - центр хаба (линк -> хаб), над ним достаточно 1 свободного блока: игрок
+    // прилетает ползком. Верхом в хаб нельзя.
     // ===========================================================================================
     private boolean doTeleport(Level level, BlockPos sourcePos, BlockPos targetPos,
                                TeleportBlockEntity be, ServerPlayer player,
-                               boolean showMessages) {
+                               boolean showMessages, boolean withCompanions) {
+        return doTeleport(level, sourcePos, targetPos, be, player, showMessages, withCompanions, null);
+    }
+
+    private boolean doTeleport(Level level, BlockPos sourcePos, BlockPos targetPos,
+                               TeleportBlockEntity be, ServerPlayer player,
+                               boolean showMessages, boolean withCompanions, @Nullable HubExit hubExit) {
+        // Приватная пара (2.3). Сообщение всегда (строка действий): иначе непонятно, почему не работает.
+        if (!canUse(player, be)) {
+            TeleportMessages.actionBar(player, "teleportblock.message.private_link");
+            return false;
+        }
+
+        // Транспорт (2.3). До 2.3 игрок верхом не телепортировался вовсе ("спешьтесь").
+        // Теперь транспорт переносится вместе с ним, если это разрешено и транспорт подходящий
+        // (см. isTeleportableMount). Для жемчуга транспорт не берётся: игрок спешивается перед
+        // переносом, как у ванильного жемчуга.
+        Entity vehicle = null;
+        if (withCompanions && player.isPassenger()) {
+            Entity root = player.getRootVehicle();
+            if (!ModConfig.get().teleportMounts.get() || !isTeleportableMount(root, player)) {
+                TeleportMessages.actionBar(player, "teleportblock.message.dismount");
+                return false;
+            }
+            vehicle = root;
+        }
+
         // Цель - другой TeleportBlock (а не waystone). У waystone-линка getTarget() == null.
-        boolean blockLink = targetPos.equals(be.getTarget());
-        boolean targetOnSubLevel = blockLink && be.isPartnerOnSubLevel();
+        // Выход из хаба (2.3) - всегда блок; мир и "на корабле ли он" берутся из данных линка.
+        boolean blockLink = hubExit != null || targetPos.equals(be.getTarget());
+        boolean targetOnSubLevel = hubExit != null ? hubExit.onSubLevel() : blockLink && be.isPartnerOnSubLevel();
 
         // Мир точки прибытия (2.2). null - измерения партнёра больше нет (например, удалён мод с
         // этим измерением): связь мёртвая, снимаем её так же, как при валидации ниже.
         // Для Waystone - мир самого камня: камень может быть в другом измерении.
-        Level targetLevel = blockLink ? be.getPartnerLevel() : resolveWaystoneLevel(level, be);
+        Level targetLevel = hubExit != null ? hubExit.spokeLevel()
+                : blockLink ? be.getPartnerLevel() : resolveWaystoneLevel(level, be);
         if (targetLevel == null) {
             unlinkSelf(level, sourcePos, be);
             TeleportMessages.actionBar(player, "teleportblock.message.link_broken");
@@ -555,11 +1029,54 @@ public class TeleportBlock extends BaseEntityBlock {
         // Для наземного партнёра getBlockEntity может загрузить его чанк - это нормально,
         // мы и так собираемся туда телепортироваться (ванильный teleport тоже грузит чанк).
         // С 2.2 партнёр ищется в своём мире и должен указывать обратно и на наш мир (pointsBackTo).
+        // Хаб (2.3): если партнёр - центр хаба, живая связь = хаб числит этот блок своим линком
+        // (у центра своего target нет). При выходе из хаба мёртвый линк снимается с хаба, а не
+        // "отвязывается" сам хаб.
+        boolean hubArrival = false;
         if (blockLink) {
             BlockEntity targetBe = targetLevel.getBlockEntity(targetPos);
-            if (!(targetBe instanceof TeleportBlockEntity partner) || !pointsBackTo(partner, targetLevel, sourcePos, level)) {
-                unlinkSelf(level, sourcePos, be);
+            TeleportBlockEntity partner = targetBe instanceof TeleportBlockEntity tbe ? tbe : null;
+            boolean alive;
+            if (partner != null && hubExit == null && partner.isHubCenter()) {
+                alive = partner.getSpoke(level.dimension(), sourcePos) != null;
+                hubArrival = alive;
+            } else {
+                alive = partner != null && pointsBackTo(partner, targetLevel, sourcePos, level);
+            }
+            if (!alive) {
+                if (hubExit != null) {
+                    be.removeSpoke(targetLevel.dimension(), targetPos);
+                } else {
+                    unlinkSelf(level, sourcePos, be);
+                }
                 TeleportMessages.actionBar(player, "teleportblock.message.link_broken");
+                return false;
+            }
+            if (hubArrival) {
+                // Структура хаба сломана - связь не снимаем: она заработает после починки
+                if (!updateHubState(targetLevel, targetPos, targetLevel.getBlockState(targetPos), partner)) {
+                    TeleportMessages.actionBar(player, "teleportblock.message.hub_inactive", missingHubBlocks(targetLevel, targetPos));
+                    return false;
+                }
+                // Приватный хаб закрыт целиком - в том числе для входа
+                if (!canUse(player, partner)) {
+                    TeleportMessages.actionBar(player, "teleportblock.message.private_link");
+                    return false;
+                }
+                // Хаб с пропусками не пускает без пропуска в хотбаре ещё на входе
+                if (!HubManager.hasRequiredPass(player, targetLevel, targetPos, partner)) {
+                    TeleportMessages.actionBar(player, "teleportblock.message.hub_need_pass");
+                    return false;
+                }
+                // Верхом в хаб нельзя: над центром не больше 2 блоков, транспорт с седоком не поместится
+                if (vehicle != null) {
+                    TeleportMessages.actionBar(player, "teleportblock.message.hub_no_mount");
+                    return false;
+                }
+            }
+            // Выход из хаба к приватному линку - по правам самого линка
+            if (hubExit != null && !canUse(player, partner)) {
+                TeleportMessages.actionBar(player, "teleportblock.message.private_link");
                 return false;
             }
         }
@@ -581,7 +1098,12 @@ public class TeleportBlock extends BaseEntityBlock {
         BlockPos feet = targetPos.above();
         BlockPos head = targetPos.above(2);
 
-        if (isObstructed(targetLevel, feet) || isObstructed(targetLevel, head)) {
+        // Хаб (2.3): над центром хаба достаточно одного свободного блока - если второй занят, игрок
+        // прилетает ползком (поза ставится сразу после переноса, см. ниже). Блок вплотную над
+        // центром - места нет, как и раньше.
+        boolean crawl = hubArrival && !isObstructed(targetLevel, feet) && isObstructed(targetLevel, head);
+
+        if (isObstructed(targetLevel, feet) || (!crawl && isObstructed(targetLevel, head))) {
             if (showMessages) {
                 TeleportMessages.actionBar(player, "teleportblock.message.blocked");
             }
@@ -591,6 +1113,14 @@ public class TeleportBlock extends BaseEntityBlock {
         if (isHazard(targetLevel.getBlockState(feet)) || isHazard(targetLevel.getBlockState(head))) {
             if (showMessages) {
                 TeleportMessages.actionBar(player, "teleportblock.message.unsafe");
+            }
+            return false;
+        }
+
+        // Транспорт с седоком (2.3) - отдельная проверка места: лошадь шире блока, верблюд выше
+        if (vehicle != null && !mountFits(targetLevel, vehicle, player, globalTarget)) {
+            if (showMessages) {
+                TeleportMessages.actionBar(player, "teleportblock.message.mount_blocked");
             }
             return false;
         }
@@ -650,17 +1180,42 @@ public class TeleportBlock extends BaseEntityBlock {
         level.playSound(player, sourceSound.x, sourceSound.y, sourceSound.z,
                 SoundEvents.ENDERMAN_TELEPORT, SoundSource.BLOCKS, 1.0f, 1.0f);
 
-        // globalTarget уже спроецирован и проверен выше
+        // Попутчики (2.3) собираются ДО переноса игрока: после него он уже далеко. Все снимаются с
+        // транспорта и поводков и переносятся по отдельности (см. bringCompanions).
+        List<Entity> riders = vehicle != null ? new ArrayList<>(vehicle.getPassengers()) : List.of();
+        List<Entity> leashed = withCompanions && ModConfig.get().teleportMounts.get()
+                ? findLeashed(player, vehicle) : List.of();
+        if (vehicle != null) {
+            vehicle.ejectPassengers();
+        } else if (player.isPassenger()) {
+            // Жемчуг верхом: игрок летит один
+            player.stopRiding();
+        }
+        for (Entity entity : leashed) {
+            // Без выпадения поводка: он сразу же снова цепляется к игроку
+            ((Leashable) entity).dropLeash(true, false);
+        }
+
+        // globalTarget уже спроецирован и проверен выше.
+        // Выход из хаба (2.3): взгляд при прилёте - ровно на выбранный линк (hubExit.yaw/pitch);
+        // в остальных случаях взгляд не меняется.
+        float arrivalYaw = hubExit != null ? hubExit.yaw() : player.getYRot();
+        float arrivalPitch = hubExit != null ? hubExit.pitch() : player.getXRot();
         if (targetLevel == level) {
-            player.teleportTo(globalTarget.x, globalTarget.y, globalTarget.z);
+            if (hubExit != null) {
+                player.teleportTo((ServerLevel) level, globalTarget.x, globalTarget.y, globalTarget.z, arrivalYaw, arrivalPitch);
+            } else {
+                player.teleportTo(globalTarget.x, globalTarget.y, globalTarget.z);
+            }
         } else {
             // Межмировой телепорт (2.2): ServerPlayer.teleportTo(ServerLevel, ...) делает
             // changeDimension. Его может отменить другой мод (событие перехода между мирами
             // NeoForge) - тогда игрок остаётся на месте, и мы не списываем опыт, не ставим
             // кулдаун и не засчитываем телепорт.
             player.teleportTo((ServerLevel) targetLevel, globalTarget.x, globalTarget.y, globalTarget.z,
-                    player.getYRot(), player.getXRot());
+                    arrivalYaw, arrivalPitch);
             if (player.level() != targetLevel) {
+                restoreCompanions(player, vehicle, riders, leashed);
                 return false;
             }
             // Звук перехода в другой мир - только этому игроку и тихо, как у ванильного портала.
@@ -668,6 +1223,15 @@ public class TeleportBlock extends BaseEntityBlock {
             player.playNotifySound(ModSounds.CROSS_DIMENSION.get(), SoundSource.BLOCKS,
                     0.25f, 0.8f + player.getRandom().nextFloat() * 0.4f);
         }
+
+        // Низкий потолок над хабом (2.3): сразу ставим позу "ползком". Ванильная поза пересчитывается
+        // в тике игрока уже ПОСЛЕ проверки удушья - без этого игрок, прилетевший стоя, мог получить
+        // тик урона, оказавшись головой в блоке. Дальше ваниль держит позу сама, пока нет места встать.
+        if (crawl) {
+            player.setPose(Pose.SWIMMING);
+        }
+
+        bringCompanions(player, targetLevel, globalTarget, vehicle, riders, leashed);
 
         // Звук прибытия (2.2) - ПОСЛЕ переноса: теперь игрок рядом с точкой прибытия и слышит его
         // целиком (раньше он проигрывался до переноса и до игрока не доходил). Слышат и окружающие.
@@ -704,6 +1268,10 @@ public class TeleportBlock extends BaseEntityBlock {
     protected int getAnalogOutputSignal(BlockState state, Level level, BlockPos pos) {
         BlockEntity be = level.getBlockEntity(pos);
         if (be instanceof TeleportBlockEntity tbe) {
+            // Центр хаба (2.3): число подключённых линков (0-6), у выключенного хаба - 0
+            if (tbe.isHubCenter()) {
+                return tbe.isHubActive() ? tbe.getHubSpokes().size() : 0;
+            }
             if (tbe.getTarget() != null || tbe.getWaystoneTarget() != null) {
                 return 8;
             }
@@ -750,6 +1318,8 @@ public class TeleportBlock extends BaseEntityBlock {
 
         BlockState targetState = partnerLevel.getBlockState(target);
         if (!(targetState.getBlock() instanceof TeleportBlock)) return;
+        // Хаб (2.3): у центра хаба нет одного партнёра, реле "линк -> хаб" не работает
+        if (isHubAt(partnerLevel, target)) return;
 
         // Не учитываем собственный POWER этого блока как входной сигнал,
         // иначе он "подхватит" то, что сам же излучает.
@@ -765,27 +1335,30 @@ public class TeleportBlock extends BaseEntityBlock {
 
     // === Passive portal: teleport on touch (standing on top), no click required ===
     // Блок всегда остаётся твёрдым - никакой отмены коллизии. Триггер - именно "касание"
-    // (игрок стоит сверху), как у нажимной плиты. Правило мода: переносится только голый
-    // игрок, не пассажир. Если над целевым блоком нет места - просто ничего не происходит,
+    // (игрок стоит сверху), как у нажимной плиты. До 2.3 переносился только пеший игрок; с 2.3
+    // и игрок верхом (на блок наступает транспорт - см. passiveTraveler) вместе с транспортом и
+    // животными на поводке, если включена опция teleport_mounts. Если над целевым блоком нет места - просто ничего не происходит,
     // никакого поиска альтернативной точки (умышленно, во избежание "бага кровати", когда
     // отсутствие свободного места телепортирует игрока в случайное соседнее место и создаёт ловушку).
     // Три доп. защиты от зависаний/ловушек: (1) зажатый Shift полностью отключает срабатывание;
     // (2) кулдаун всегда не меньше 1 тика (MIN_PASSIVE_COOLDOWN_TICKS), даже если в конфиге стоит 0 -
     // stepOn вызывается каждый тик, пока игрок стоит на блоке, и без этого лимита это будет
     // тысячи вызовов teleportTo в секунду; (3) fix 2.0.1 - блок прибытия не срабатывает, пока
-    // игрок с него не сошёл (ARRIVALS), иначе стояние на B отправляло обратно на A по кругу.
+    // игрок с него не сошёл (ARRIVALS), иначе стояние на B отправляло обратно на A по кругу;
+    // (4) fix 2.3 - после неудачной попытки следующая не раньше чем через секунду (PASSIVE_RETRY).
 
     @Override
     public void stepOn(Level level, BlockPos pos, BlockState state, Entity entity) {
         super.stepOn(level, pos, state, entity);
         if (level.isClientSide()) return;
         if (!state.getValue(PASSIVE)) return;
-        if (!(entity instanceof ServerPlayer player)) return;
-        if (player.isPassenger()) return;
+        ServerPlayer player = passiveTraveler(entity);
+        if (player == null) return;
 
         // Защита от ловушек: зажатый Shift отключает срабатывание. Игрок может спокойно
         // встать/пройти рядом или специально задержаться на портале, не улетая никуда.
-        if (player.isShiftKeyDown()) return;
+        // Верхом Shift означает "спешиться", поэтому для всадника эта защита не действует.
+        if (!player.isPassenger() && player.isShiftKeyDown()) return;
 
         // Игрок только что прибыл на этот блок и ещё с него не сошёл
         if (isStillOnArrival(player, level, pos)) return;
@@ -805,10 +1378,28 @@ public class TeleportBlock extends BaseEntityBlock {
         // В отличие от клика, тут молча игнорируем кулдаун - иначе сообщение будет
         // спамиться каждый тик, пока игрок стоит на блоке.
         if (isOnCooldown(player.getUUID(), key, cooldownTicks, now)) return;
+        if (isWaitingRetry(player.getUUID(), key, now)) return;
 
-        if (doTeleport(level, pos, target, be, player, false)) {
+        if (doTeleport(level, pos, target, be, player, true, true)) {
             setCooldown(player.getUUID(), key, now);
+            clearRetry(player.getUUID(), key);
+        } else {
+            setRetry(player.getUUID(), key, now);
         }
+    }
+
+    // Кого переносит пассивный блок (2.3): пешего игрока, или игрока, сидящего на наступившем
+    // транспорте (верхом игрок сам на блок не наступает - наступает лошадь). Пассажир-игрок сам по
+    // себе блок не активирует: stepOn для него приходит, только если он на земле.
+    private static @Nullable ServerPlayer passiveTraveler(Entity entity) {
+        if (entity instanceof ServerPlayer player) {
+            return player.isPassenger() ? null : player;
+        }
+        if (entity.isPassenger() || !ModConfig.get().teleportMounts.get()) return null;
+        for (Entity passenger : entity.getPassengers()) {
+            if (passenger instanceof ServerPlayer player) return player;
+        }
+        return null;
     }
 
     // Переключение активный/пассивный режим для пары блоков. Свойство синхронизируется
@@ -821,6 +1412,13 @@ public class TeleportBlock extends BaseEntityBlock {
         // любому блоку доиграет ту старую линковку и отвяжет партнёра, хотя игрок ожидал
         // просто переключить режим.
         PENDING_LINKS.remove(player.getUUID());
+
+        // Центр хаба (2.3) не переключается: он всегда "пассивный в одну сторону" - сам не
+        // телепортирует, а выбор линка открывается, когда на нём стоят
+        if (be.isHubCenter()) {
+            TeleportMessages.actionBar(player, "teleportblock.message.hub_center_mode");
+            return;
+        }
 
         BlockPos target = be.getTarget();
         if (target == null) {
@@ -844,9 +1442,11 @@ public class TeleportBlock extends BaseEntityBlock {
         level.setBlock(pos, state.setValue(PASSIVE, newPassive), Block.UPDATE_ALL);
 
         // Партнёр - в своём мире (2.2). canAccessPartner выше гарантирует, что partnerLevel не null.
+        // Линк хаба (2.3) переключает только себя: у каждого линка хаба свой режим
         Level partnerLevel = be.getPartnerLevel();
         BlockState targetState = partnerLevel.getBlockState(target);
-        if (targetState.getBlock() instanceof TeleportBlock && targetState.hasProperty(PASSIVE)) {
+        if (targetState.getBlock() instanceof TeleportBlock && targetState.hasProperty(PASSIVE)
+                && !isHubAt(partnerLevel, target)) {
             partnerLevel.setBlock(target, targetState.setValue(PASSIVE, newPassive), Block.UPDATE_ALL);
         }
 
@@ -871,10 +1471,17 @@ public class TeleportBlock extends BaseEntityBlock {
 
         net.minecraft.world.entity.Entity owner = pearl.getOwner();
         if (!(owner instanceof ServerPlayer player)) return;
+        // Fix 2.3: жемчуг мог улететь в другое измерение (через портал), а игрок остался в своём.
+        // Раньше doTeleport переносил игрока по координатам партнёра, но в его СОБСТВЕННОМ мире -
+        // мимо всех проверок места (они делались в мире жемчуга), вплоть до попадания в камень.
+        // Такой жемчуг обрабатывает ваниль.
+        if (player.level() != level) return;
 
         BlockPos pos = hit.getBlockPos();
         TeleportBlockEntity be = (TeleportBlockEntity) level.getBlockEntity(pos);
         if (be == null) return;
+        // Центр хаба (2.3) сам никуда не телепортирует - жемчуг срабатывает как обычный
+        if (be.isHubCenter()) return;
 
         // Кулдаун жемчуга
         long pearlCooldownTicks = ModConfig.get().pearlCooldownSeconds.get() * 20L;
@@ -901,7 +1508,7 @@ public class TeleportBlock extends BaseEntityBlock {
             if (waystonePos == null) return;
 
             // Убиваем жемчуг только после успешного телепорта (иначе ваниль сама телепортнёт игрока к блоку)
-            if (doTeleport(level, pos, waystonePos, be, player, false)) {
+            if (doTeleport(level, pos, waystonePos, be, player, false, false)) {
                 pearl.discard();
                 setCooldown(player.getUUID(), key, now);
             }
@@ -910,7 +1517,7 @@ public class TeleportBlock extends BaseEntityBlock {
 
         // Block-телепорт через жемчуг
         if (blockTarget != null) {
-            if (doTeleport(level, pos, blockTarget, be, player, false)) {
+            if (doTeleport(level, pos, blockTarget, be, player, false, false)) {
                 pearl.discard();
                 setCooldown(player.getUUID(), key, now);
             }
@@ -948,6 +1555,16 @@ public class TeleportBlock extends BaseEntityBlock {
 
                 level.playSound(null, pos, SoundEvents.ANVIL_USE, SoundSource.BLOCKS, 0.5f, 1.0f);
                 TeleportMessages.actionBar(player, "teleportblock.message.named", name);
+            }
+            return ItemInteractionResult.SUCCESS;
+        }
+
+        // Крюк для растяжки (2.3): сделать пару приватной / общей - см. togglePrivate.
+        // Без Shift: со Shift предмет обрабатывается раньше блока, и крюк просто поставился бы.
+        if (stack.is(Items.TRIPWIRE_HOOK) && !player.isShiftKeyDown()) {
+            if (level.isClientSide()) return ItemInteractionResult.SUCCESS;
+            if (level.getBlockEntity(pos) instanceof TeleportBlockEntity be) {
+                togglePrivate(level, pos, player, be);
             }
             return ItemInteractionResult.SUCCESS;
         }
@@ -1048,6 +1665,21 @@ public class TeleportBlock extends BaseEntityBlock {
                         return InteractionResult.FAIL;
                     }
 
+                    // Хаб (2.3): если один из блоков - центр хаба, второй подключается к нему линком.
+                    // Хаб к хабу не подключается: сеть - одна "звезда".
+                    boolean firstIsHub = firstBe.isHubCenter();
+                    boolean secondIsHub = be.isHubCenter();
+                    if (firstIsHub && secondIsHub) {
+                        TeleportMessages.actionBar(player, "teleportblock.message.hub_to_hub");
+                        return InteractionResult.FAIL;
+                    }
+                    if (firstIsHub) {
+                        return connectSpoke(player, firstLevel, firstPos, firstBe, level, pos, be);
+                    }
+                    if (secondIsHub) {
+                        return connectSpoke(player, level, pos, be, firstLevel, firstPos, firstBe);
+                    }
+
                     // Если любой из двух блоков уже был к кому-то привязан - у старого партнёра
                     // останется "мёртвая" ссылка, если явно его не отвязать. Это и есть баг
                     // "цепь расвязывается" / блок висит координатами и занимает слот линка.
@@ -1068,6 +1700,9 @@ public class TeleportBlock extends BaseEntityBlock {
                     // Владелец пары - тот, кто её связал
                     firstBe.setOwner(player.getUUID());
                     be.setOwner(player.getUUID());
+                    // Новая пара всегда общая (2.3): приватность старой пары не наследуется
+                    firstBe.setPrivate(false);
+                    be.setPrivate(false);
 
                     String existingName = firstBe.getLinkName() != null ? firstBe.getLinkName() : be.getLinkName();
                     if (existingName != null) {
@@ -1091,10 +1726,16 @@ public class TeleportBlock extends BaseEntityBlock {
                 TeleportMessages.actionBar(player, "teleportblock.message.first_selected");
             }
         } else {
-            if (player.isPassenger()) {
-                TeleportMessages.actionBar(player, "teleportblock.message.dismount");
-                return InteractionResult.FAIL;
+            // Центр хаба (2.3) по клику не телепортирует: клик по нему, стоя на нём, снова открывает
+            // выбор линка (после выхода из выбора Shift), а у выключенного хаба подсвечивает, где
+            // не хватает обсидиана
+            if (be.isHubCenter() && player instanceof ServerPlayer serverPlayer) {
+                HubManager.onHubUse(this, level, pos, be, serverPlayer);
+                return InteractionResult.SUCCESS;
             }
+
+            // Игрок верхом (2.3): до 2.3 здесь был отказ "спешьтесь". Теперь решает doTeleport -
+            // транспорт переносится вместе с игроком, если это разрешено (опция teleport_mounts).
 
             long cooldownTicks = ModConfig.get().cooldownSeconds.get() * 20L;
             long now = level.getGameTime();
@@ -1103,6 +1744,10 @@ public class TeleportBlock extends BaseEntityBlock {
             BlockPos blockTarget = be.getTarget();
 
             if (waystoneTarget == null && blockTarget == null) {
+                // Вокруг несвязанного блока уже начали строить хаб (2.3) - показываем, чего не хватает
+                if (player instanceof ServerPlayer serverPlayer && HubManager.showHubProgress(level, pos, serverPlayer)) {
+                    return InteractionResult.SUCCESS;
+                }
                 TeleportMessages.actionBar(player, "teleportblock.message.not_linked");
                 return InteractionResult.SUCCESS;
             }
@@ -1131,7 +1776,7 @@ public class TeleportBlock extends BaseEntityBlock {
                 }
 
                 if (player instanceof ServerPlayer serverPlayer) {
-                    if (doTeleport(level, pos, waystonePos, be, serverPlayer, true)) {
+                    if (doTeleport(level, pos, waystonePos, be, serverPlayer, true, true)) {
                         setCooldown(player.getUUID(), key, now);
                     }
                 }
@@ -1140,7 +1785,7 @@ public class TeleportBlock extends BaseEntityBlock {
 
             // Обычный телепорт
             if (blockTarget != null && player instanceof ServerPlayer serverPlayer) {
-                if (doTeleport(level, pos, blockTarget, be, serverPlayer, true)) {
+                if (doTeleport(level, pos, blockTarget, be, serverPlayer, true, true)) {
                     setCooldown(player.getUUID(), key, now);
                 }
             }
@@ -1164,6 +1809,11 @@ public class TeleportBlock extends BaseEntityBlock {
             if (be != null) {
                 TeleportBlockEntity.releaseColor(be.getLinkColor());
 
+                // Сломали центр хаба (2.3) - все его линки остаются без пары
+                if (be.isHubCenter()) {
+                    unlinkHubSpokes(level, pos, be);
+                }
+
                 // Fix 2.0.1: партнёр на выгруженном корабле не трогаем (иначе грузим плот-чанк).
                 // Его ссылка на нас станет мёртвой и будет снята автоматически при следующей
                 // попытке телепорта с его стороны (валидация ссылки в doTeleport).
@@ -1179,7 +1829,11 @@ public class TeleportBlock extends BaseEntityBlock {
                         pairedBe.setTarget(null);
                         pairedBe.setLinkColor(-1);
                         pairedBe.setOwner(null);
+                        pairedBe.setPrivate(false);
                         resetLinkState(pairedLevel, pairedPos);
+                    } else if (paired instanceof TeleportBlockEntity hubBe && hubBe.isHubCenter()) {
+                        // Сломали линк хаба (2.3) - хаб его забывает, номер освобождается
+                        hubBe.removeSpoke(level.dimension(), pos);
                     }
                 }
             }
@@ -1223,7 +1877,11 @@ public class TeleportBlock extends BaseEntityBlock {
             oldPartnerBe.setTarget(null);
             oldPartnerBe.setLinkColor(-1);
             oldPartnerBe.setOwner(null);
+            oldPartnerBe.setPrivate(false);
             resetLinkState(oldLevel, oldTarget);
+        } else if (oldPartner instanceof TeleportBlockEntity oldHub && oldHub.isHubCenter()) {
+            // Блок был линком хаба (2.3) - хаб его забывает, номер освобождается
+            oldHub.removeSpoke(level.dimension(), pos);
         }
     }
 

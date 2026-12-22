@@ -1,5 +1,10 @@
 {
   "variants": {
-    "": { "model": "teleportblock:block/teleport_block" }
+    "hub=false": {
+      "model": "teleportblock:block/teleport_block"
+    },
+    "hub=true": {
+      "model": "teleportblock:block/teleport_block_hub"
+    }
   }
 }

@@ -1,0 +1,16 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.aeldrin.teleportblock.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "mixins": [
+    "IngredientMixin"
+  ],
+  "client": [
+    "client.ItemRendererMixin",
+    "client.CryingObsidianBlockMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

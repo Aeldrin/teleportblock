@@ -3,6 +3,7 @@ package com.aeldrin.teleportblock;
 import com.aeldrin.teleportblock.advancement.ModAdvancements;
 import com.aeldrin.teleportblock.client.TeleportBlockConfigScreen;
 import com.aeldrin.teleportblock.compat.ponder.TeleportBlockPonderPlugin;
+import com.aeldrin.teleportblock.hub.HubPassEvents;
 import net.createmod.ponder.foundation.PonderIndex;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
@@ -34,6 +35,10 @@ public class TeleportBlockMod {
         ModMapDecorations.MAP_DECORATION_TYPES.register(modEventBus);
         ModStats.CUSTOM_STATS.register(modEventBus);
         ModSounds.SOUND_EVENTS.register(modEventBus);
+        // Хаб (2.3): компонент пропуска и пакеты выбора линка
+        ModDataComponents.DATA_COMPONENTS.register(modEventBus);
+        ModParticles.PARTICLE_TYPES.register(modEventBus);
+        modEventBus.addListener(com.aeldrin.teleportblock.network.ModNetwork::register);
             modEventBus.addListener((net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent event) -> {
                 event.enqueueWork(ModStats::init);
             });
@@ -42,6 +47,14 @@ public class TeleportBlockMod {
         NeoForge.EVENT_BUS.addListener(GameEventHandlers::onExplosion);
         NeoForge.EVENT_BUS.addListener(ModEventHandlers::onPlayerLoggedOut);
         NeoForge.EVENT_BUS.addListener(ModEventHandlers::onPlayerTick);
+        NeoForge.EVENT_BUS.addListener(ModEventHandlers::onServerStopped);
+        // Пропуск хаба (2.3): привязка Shift+ПКМ по хабу и запрет использования предмета-пропуска
+        NeoForge.EVENT_BUS.addListener(HubPassEvents::onRightClickBlock);
+        NeoForge.EVENT_BUS.addListener(HubPassEvents::onRightClickItem);
+        NeoForge.EVENT_BUS.addListener(HubPassEvents::onEntityInteract);
+        NeoForge.EVENT_BUS.addListener(HubPassEvents::onEntityInteractSpecific);
+        NeoForge.EVENT_BUS.addListener(HubPassEvents::onUseItemStart);
+        NeoForge.EVENT_BUS.addListener(HubPassEvents::onFuelBurnTime);
 
         modEventBus.addListener((FMLClientSetupEvent event) -> {
             // Ponder встроен в Create (jar-in-jar), в наш мод - нет (compileOnly). Без проверки

@@ -9,6 +9,10 @@ displayName = "Teleport Block"
 logoFile = "logo.png"
 description = '''A simple block that teleports players to a linked block. Shift-click two blocks to link them, right-click to teleport. Supports Name Tags, vanilla maps, Ender Pearls, JourneyMap, Jade, and more.'''
 
+# Миксины (2.3): пропуск хаба - свечение своим цветом и запрет крафта из пропуска
+[[mixins]]
+config = "teleportblock.mixins.json"
+
 [[dependencies.teleportblock]]
 modId = "neoforge"
 type = "required"

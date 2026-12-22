@@ -1,11 +1,13 @@
 package com.aeldrin.teleportblock;
 
 import com.aeldrin.teleportblock.block.TeleportBlock;
+import com.aeldrin.teleportblock.hub.HubManager;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.CreativeModeTabs;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.event.BuildCreativeModeTabContentsEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.event.tick.PlayerTickEvent;
 
 public class ModEventHandlers {
@@ -24,6 +26,13 @@ public class ModEventHandlers {
         TeleportBlock.clearPlayerData(event.getEntity().getUUID());
     }
 
+    // Fix 2.3: при остановке сервера (в одиночной игре - при выходе из мира) чистим всё, что мод
+    // держит в памяти по игрокам, чтобы ничего не перенеслось в следующий открытый мир
+    @SubscribeEvent
+    public static void onServerStopped(ServerStoppedEvent event) {
+        TeleportBlock.clearAllData();
+    }
+
     // Снимает отметку "игрок стоит на блоке прибытия", когда он с него сошёл
     // (см. TeleportBlock.ARRIVALS / tickArrival - защита от пинг-понга в пассивном режиме).
     // Только сервер; для игроков без отметки - один lookup в HashMap.
@@ -33,6 +42,8 @@ public class ModEventHandlers {
             TeleportBlock.tickArrival(serverPlayer);
             // 2.2: белая подсветка первого блока, пока игрок выбирает пару для линковки
             TeleportBlock.tickPendingHighlight(serverPlayer);
+            // 2.3: выбор линка в хабе (игрок встал на центр хаба) и проверка пропусков
+            HubManager.tick(serverPlayer);
         }
     }
 }

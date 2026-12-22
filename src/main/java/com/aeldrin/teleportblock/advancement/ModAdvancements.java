@@ -17,6 +17,10 @@ public class ModAdvancements {
     public static final DeferredHolder<CriterionTrigger<?>, LinkTrigger> LINK_TRIGGER =
             TRIGGERS.register("link", () -> LinkTrigger.INSTANCE);
 
+    // Хаб собран (2.3)
+    public static final DeferredHolder<CriterionTrigger<?>, HubTrigger> HUB_TRIGGER =
+            TRIGGERS.register("hub", () -> HubTrigger.INSTANCE);
+
     public static void register(IEventBus modEventBus) {
         TRIGGERS.register(modEventBus);
     }

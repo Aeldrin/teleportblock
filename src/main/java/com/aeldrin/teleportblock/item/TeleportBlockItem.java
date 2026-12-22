@@ -85,6 +85,12 @@ public class TeleportBlockItem extends BlockItem {
         // Владелец (2.1, опция owner_only): чужую пару нельзя перелинковать на Waystone
         if (!TeleportBlock.checkCanModify(player, be)) return InteractionResult.FAIL;
 
+        // Центр хаба (2.3) связывается только со своими линками - не с Waystone
+        if (be.isHubCenter()) {
+            TeleportMessages.actionBar(player, "teleportblock.message.hub_waystone");
+            return InteractionResult.FAIL;
+        }
+
         BlockPos waystonePos = WaystoneCompat.getWaystonePos(serverLevel, waystoneId);
         if (waystonePos == null) {
             TeleportMessages.chat(player, "teleportblock.message.waystone_not_found");
@@ -93,6 +99,8 @@ public class TeleportBlockItem extends BlockItem {
 
         be.setWaystoneTarget(waystoneId);
         be.setOwner(player.getUUID());
+        // Новая связь всегда общая (2.3): приватность прежней связи не наследуется
+        be.setPrivate(false);
         String waystoneName = WaystoneCompat.getWaystoneName(serverLevel, waystoneId);
         blockLevel.playSound(null, pendingPos, SoundEvents.END_PORTAL_FRAME_FILL, SoundSource.BLOCKS, 1.0f, 1.0f);
         TeleportMessages.chat(player, "teleportblock.message.linked_to_waystone", waystoneName != null ? waystoneName : "Waystone");

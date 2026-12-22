@@ -9,6 +9,9 @@ import net.minecraft.core.HolderLookup;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtUtils;
+import net.minecraft.nbt.Tag;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
@@ -23,6 +26,12 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 public class TeleportBlockEntity extends BlockEntity {
@@ -52,8 +61,52 @@ public class TeleportBlockEntity extends BlockEntity {
     @Nullable
     private UUID owner;
 
+    // Приватная пара (2.3): пользоваться могут только владелец, его команда/пати и операторы
+    // (см. TeleportBlock.canUse). Флаг общий для пары и хранится на обоих блоках.
+    private boolean privateLink = false;
+
+    // === Хаб (2.3) ===
+    // Центральный блок хаба хранит до 6 подключённых блоков ("линков"). Сам центр ни с кем не
+    // связан (target == null), а у каждого подключённого блока target указывает на центр хаба -
+    // поэтому телепорт "линк -> хаб" идёт обычной дорогой doTeleport, а "хаб -> линк" -
+    // через выбор в хабе (HubManager). Номер линка (1-6) выдаётся при подключении и не сдвигается,
+    // когда другие линки отключают: освободившийся номер занимает следующее подключение.
+    // Имя, цвет, приватность и владелец линка - копия данных подключённого блока: так список для
+    // выбора строится без загрузки чанков линков. Копия обновляется при подключении, переименовании
+    // и переключении приватности (HubManager.refreshSpoke) и при каждом открытии списка, если чанк
+    // линка загружен.
+    // realPos - мировая позиция линка на момент подключения (для блока на корабле Sable отличается
+    // от pos, как realTarget у обычной пары).
+    public record HubSpoke(int number, ResourceKey<Level> dimension, BlockPos pos, @Nullable BlockPos realPos,
+                           @Nullable String name, int color, boolean privateLink, @Nullable UUID owner) {
+        public boolean isAt(ResourceKey<Level> dim, BlockPos p) {
+            return dimension.equals(dim) && pos.equals(p);
+        }
+
+        public boolean onSubLevel() {
+            return realPos != null && !realPos.equals(pos);
+        }
+    }
+
+    public static final int MAX_HUB_SPOKES = 6;
+
+    private final List<HubSpoke> hubSpokes = new ArrayList<>();
+
+    // Выданные пропуска хаба (2.3). У каждого пропуска свой id: отвязка одного пропуска не трогает
+    // остальные, а пропуск, чьего id здесь нет, недействителен (тускнеет у игрока - см. HubPass).
+    // Пустой набор - пропуск не нужен.
+    private final Set<UUID> hubPasses = new HashSet<>();
+    // Защита от бесконечного роста набора, если пропуска теряются
+    public static final int MAX_HUB_PASSES = 64;
+
+    // Проверка структуры хаба раз в HUB_CHECK_INTERVAL тиков. Смещение по позиции раскидывает
+    // проверки разных блоков по разным тикам, чтобы они не совпадали.
+    private static final int HUB_CHECK_INTERVAL = 40;
+    private final int hubCheckOffset;
+
     public TeleportBlockEntity(BlockPos pos, BlockState state) {
         super(ModBlockEntities.TELEPORT_BLOCK_ENTITY.get(), pos, state);
+        this.hubCheckOffset = Math.floorMod(pos.hashCode(), HUB_CHECK_INTERVAL);
     }
 
     public @Nullable BlockPos getTarget() { return target; }
@@ -171,6 +224,126 @@ public class TeleportBlockEntity extends BlockEntity {
         setChanged();
     }
 
+    public boolean isPrivate() { return privateLink; }
+
+    public void setPrivate(boolean privateLink) {
+        if (this.privateLink == privateLink) return;
+        this.privateLink = privateLink;
+        setChanged();
+    }
+
+    // Применить действие к этому блоку и к партнёру (2.3) - для общих настроек пары.
+    // Партнёр - только если к нему можно обратиться (canAccessPartner: не грузим плот-чанк
+    // выгруженного корабля) и он действительно указывает обратно на этот блок: блок с устаревшей
+    // ссылкой не должен менять чужую, уже новую пару бывшего партнёра.
+    public void forPair(java.util.function.Consumer<TeleportBlockEntity> action) {
+        action.accept(this);
+        if (target == null || level == null || level.isClientSide() || !canAccessPartner()) return;
+        Level partnerLevel = getPartnerLevel();
+        if (partnerLevel.getBlockEntity(target) instanceof TeleportBlockEntity partner && partner != this
+                && worldPosition.equals(partner.getTarget())) {
+            ResourceKey<Level> backDimension = partner.getTargetDimension() != null
+                    ? partner.getTargetDimension() : partnerLevel.dimension();
+            if (backDimension.equals(level.dimension())) {
+                action.accept(partner);
+            }
+        }
+    }
+
+    // === Хаб (2.3): данные ===
+
+    // Центр хаба: структура собрана (свойство блока HUB) или к блоку уже подключены линки
+    // (структура может быть временно сломана - тогда хаб выключен, но линки сохраняются).
+    public boolean isHubCenter() {
+        return isHubActive() || !hubSpokes.isEmpty();
+    }
+
+    // Хаб собран и работает
+    public boolean isHubActive() {
+        BlockState state = getBlockState();
+        return state.hasProperty(TeleportBlock.HUB) && state.getValue(TeleportBlock.HUB);
+    }
+
+    public List<HubSpoke> getHubSpokes() {
+        return Collections.unmodifiableList(hubSpokes);
+    }
+
+    public @Nullable HubSpoke getSpoke(ResourceKey<Level> dimension, BlockPos pos) {
+        for (HubSpoke spoke : hubSpokes) {
+            if (spoke.isAt(dimension, pos)) return spoke;
+        }
+        return null;
+    }
+
+    public @Nullable HubSpoke getSpoke(int number) {
+        for (HubSpoke spoke : hubSpokes) {
+            if (spoke.number() == number) return spoke;
+        }
+        return null;
+    }
+
+    // Наименьший свободный номер или -1, если все 6 заняты
+    public int freeSpokeNumber() {
+        for (int n = 1; n <= MAX_HUB_SPOKES; n++) {
+            if (getSpoke(n) == null) return n;
+        }
+        return -1;
+    }
+
+    // Добавить или заменить линк (по номеру). Список держится отсортированным по номеру.
+    public void putSpoke(HubSpoke spoke) {
+        hubSpokes.removeIf(s -> s.number() == spoke.number() || s.isAt(spoke.dimension(), spoke.pos()));
+        hubSpokes.add(spoke);
+        hubSpokes.sort(Comparator.comparingInt(HubSpoke::number));
+        setChanged();
+        syncToClient();
+    }
+
+    public boolean removeSpoke(ResourceKey<Level> dimension, BlockPos pos) {
+        boolean removed = hubSpokes.removeIf(s -> s.isAt(dimension, pos));
+        if (removed) {
+            setChanged();
+            syncToClient();
+        }
+        return removed;
+    }
+
+    public void clearSpokes() {
+        if (hubSpokes.isEmpty()) return;
+        hubSpokes.clear();
+        setChanged();
+        syncToClient();
+    }
+
+    public boolean requiresPass() {
+        return !hubPasses.isEmpty();
+    }
+
+    public boolean hasPass(UUID passId) {
+        return hubPasses.contains(passId);
+    }
+
+    public boolean canIssuePass() {
+        return hubPasses.size() < MAX_HUB_PASSES;
+    }
+
+    public void addPass(UUID passId) {
+        if (hubPasses.add(passId)) setChanged();
+    }
+
+    public void removePass(UUID passId) {
+        if (hubPasses.remove(passId)) setChanged();
+    }
+
+    // Серверный тикер: только периодическая проверка структуры хаба (TeleportBlock.updateHubState).
+    // Для обычного блока проверка заканчивается на первом же отсутствующем обсидиане.
+    public static void serverTick(Level level, BlockPos pos, BlockState state, TeleportBlockEntity be) {
+        if ((level.getGameTime() + be.hubCheckOffset) % HUB_CHECK_INTERVAL != 0) return;
+        if (state.getBlock() instanceof TeleportBlock block) {
+            block.updateHubState(level, pos, state, be);
+        }
+    }
+
     // === Unique color tracking (best-effort, per-session) ===
     // Не переживает перезагрузку сервера и не видит блоки в незагруженных чанках -
     // это осознанное ограничение, а не баг: на 16M цветов коллизия практически
@@ -228,7 +401,13 @@ public class TeleportBlockEntity extends BlockEntity {
         if (target != null && level != null && !level.isClientSide() && canAccessPartner()) {
             BlockEntity paired = getPartnerLevel().getBlockEntity(target);
             if (paired instanceof TeleportBlockEntity pairedBe) {
-                pairedBe.setLinkName(name);
+                // Хаб (2.3): имя линка не переименовывает хаб - обновляется только его копия
+                // данных этого линка (у хаба своё имя, его ставят биркой по самому хабу)
+                if (pairedBe.getSpoke(level.dimension(), worldPosition) != null) {
+                    com.aeldrin.teleportblock.hub.HubManager.refreshSpoke(pairedBe, level.dimension(), this);
+                } else {
+                    pairedBe.setLinkName(name);
+                }
             }
         }
     }
@@ -263,6 +442,31 @@ public class TeleportBlockEntity extends BlockEntity {
     private static final float CROSS_DIMENSION_PER_SECOND = 16f;
     // След к партнёру (~9)
     private static final float TRAIL_PER_SECOND = 3f;
+    // Собранный хаб (2.3): ближнее втягивание с 1.4-2.6 блока (~40) и дальнее со сферы 2.8-3.6 (~25)
+    private static final float HUB_PER_SECOND = 18f;
+    private static final float HUB_FAR_PER_SECOND = 11f;
+    // Слёзы от рамки хаба к центру (~10 одновременно в полёте)
+    private static final float HUB_TEARS_PER_SECOND = 5f;
+
+    // Слеза с поверхности случайного блока рамки хаба, летит в центр хаба
+    private static void spawnHubTear(Level level, BlockPos hubPos, Vec3 center, RandomSource random) {
+        BlockPos source = hubPos.offset(com.aeldrin.teleportblock.hub.HubStructure.randomOffset(random));
+        if (!level.getBlockState(source).is(net.minecraft.world.level.block.Blocks.CRYING_OBSIDIAN)) return;
+        spawnTearFrom(level, source, center, random);
+    }
+
+    // Слеза от блока source к точке center (частица hub_tear: "скорость" при спавне - смещение до
+    // цели). Стартует с грани блока, обращённой к хабу, чтобы не появляться внутри блока - поэтому
+    // слёзы нижнего слоя рамки летят вверх, верхнего - вниз. Используется и для ванильных слёз
+    // рамки (CryingObsidianBlockMixin): вместо того чтобы капать вниз, они тоже летят в хаб.
+    public static void spawnTearFrom(Level level, BlockPos source, Vec3 center, RandomSource random) {
+        Vec3 blockCenter = Vec3.atCenterOf(source);
+        Vec3 toHub = center.subtract(blockCenter).normalize();
+        Vec3 start = blockCenter.add(toHub.scale(0.6)).add(
+                (random.nextDouble() - 0.5) * 0.6, (random.nextDouble() - 0.5) * 0.6, (random.nextDouble() - 0.5) * 0.6);
+        level.addParticle(com.aeldrin.teleportblock.ModParticles.HUB_TEAR.get(), start.x, start.y, start.z,
+                center.x - start.x, center.y - start.y, center.z - start.z);
+    }
 
     // Сколько частиц выпустить в этот тик при заданной плотности "в секунду". Дробная часть
     // разыгрывается случайно, поэтому в среднем получается ровно perSecond, и значения больше
@@ -283,6 +487,27 @@ public class TeleportBlockEntity extends BlockEntity {
 
         RandomSource random = level.getRandom();
         boolean linked = be.target != null || be.waystoneTarget != null;
+
+        // Собранный хаб (2.3): к нему летит больше частиц и с большего расстояния, а текстура
+        // крутится на 30% быстрее (отдельная модель с ускоренной анимацией - teleport_block_hub).
+        // Плачущий обсидиан структуры "отдаёт" хабу слёзы: они отрываются от блоков рамки и летят
+        // в центр (ванильные капли продолжают капать как обычно).
+        if (state.hasProperty(TeleportBlock.HUB) && state.getValue(TeleportBlock.HUB)) {
+            for (int i = particlesThisTick(random, HUB_PER_SECOND); i > 0; i--) {
+                spawnInflowFromSphere(level, center, random, 1.4, 1.2);
+            }
+            for (int i = particlesThisTick(random, HUB_FAR_PER_SECOND); i > 0; i--) {
+                spawnInflowFromSphere(level, center, random, 2.8, 0.8);
+            }
+            for (int i = particlesThisTick(random, HUB_TEARS_PER_SECOND); i > 0; i--) {
+                spawnHubTear(level, pos, center, random);
+            }
+            if (random.nextInt(140) == 0) {
+                level.playLocalSound(worldCenter.x, worldCenter.y, worldCenter.z, ModSounds.AMBIENT.get(),
+                        SoundSource.BLOCKS, 0.3f, 1.1f + random.nextFloat() * 0.2f, false);
+            }
+            return;
+        }
 
         if (!linked) {
             // Не связан - редкие одиночные частицы: видно, что блок "спит"
@@ -450,6 +675,39 @@ public class TeleportBlockEntity extends BlockEntity {
         if (owner != null) {
             tag.putUUID("owner", owner);
         }
+        if (privateLink) {
+            tag.putBoolean("private", true);
+        }
+        // Хаб (2.3)
+        if (!hubSpokes.isEmpty()) {
+            ListTag spokes = new ListTag();
+            for (HubSpoke spoke : hubSpokes) {
+                CompoundTag s = new CompoundTag();
+                s.putInt("n", spoke.number());
+                s.putString("dim", spoke.dimension().location().toString());
+                s.putInt("x", spoke.pos().getX());
+                s.putInt("y", spoke.pos().getY());
+                s.putInt("z", spoke.pos().getZ());
+                if (spoke.realPos() != null) {
+                    s.putInt("rx", spoke.realPos().getX());
+                    s.putInt("ry", spoke.realPos().getY());
+                    s.putInt("rz", spoke.realPos().getZ());
+                }
+                if (spoke.name() != null) s.putString("name", spoke.name());
+                s.putInt("color", spoke.color());
+                if (spoke.privateLink()) s.putBoolean("private", true);
+                if (spoke.owner() != null) s.putUUID("owner", spoke.owner());
+                spokes.add(s);
+            }
+            tag.put("hub_spokes", spokes);
+        }
+        if (!hubPasses.isEmpty()) {
+            ListTag passes = new ListTag();
+            for (UUID id : hubPasses) {
+                passes.add(NbtUtils.createUUID(id));
+            }
+            tag.put("hub_passes", passes);
+        }
     }
 
     @Override
@@ -478,7 +736,35 @@ public class TeleportBlockEntity extends BlockEntity {
         linkName = tag.contains("link_name") ? tag.getString("link_name") : null;
         linkColor = tag.contains("link_color") ? tag.getInt("link_color") : -1;
         owner = tag.hasUUID("owner") ? tag.getUUID("owner") : null;
+        privateLink = tag.getBoolean("private");
         registerColor(linkColor);
+
+        // Хаб (2.3). Битая запись (неизвестное измерение, номер вне 1-6, повтор номера) пропускается.
+        hubSpokes.clear();
+        ListTag spokes = tag.getList("hub_spokes", Tag.TAG_COMPOUND);
+        for (int i = 0; i < spokes.size(); i++) {
+            CompoundTag s = spokes.getCompound(i);
+            int number = s.getInt("n");
+            ResourceLocation spokeDim = ResourceLocation.tryParse(s.getString("dim"));
+            if (number < 1 || number > MAX_HUB_SPOKES || spokeDim == null || getSpoke(number) != null) continue;
+            BlockPos spokePos = new BlockPos(s.getInt("x"), s.getInt("y"), s.getInt("z"));
+            BlockPos real = s.contains("rx") ? new BlockPos(s.getInt("rx"), s.getInt("ry"), s.getInt("rz")) : null;
+            hubSpokes.add(new HubSpoke(number, ResourceKey.create(Registries.DIMENSION, spokeDim), spokePos, real,
+                    s.contains("name") ? s.getString("name") : null,
+                    s.contains("color") ? s.getInt("color") : -1,
+                    s.getBoolean("private"),
+                    s.hasUUID("owner") ? s.getUUID("owner") : null));
+        }
+        hubSpokes.sort(Comparator.comparingInt(HubSpoke::number));
+        hubPasses.clear();
+        ListTag passes = tag.getList("hub_passes", Tag.TAG_INT_ARRAY);
+        for (int i = 0; i < passes.size(); i++) {
+            try {
+                hubPasses.add(NbtUtils.loadUUID(passes.get(i)));
+            } catch (IllegalArgumentException ignored) {
+                // повреждённая запись - пропускаем
+            }
+        }
     }
 
     @Override

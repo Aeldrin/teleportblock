@@ -58,6 +58,27 @@ public final class TeleportMessages {
             Map.entry("not_owner", Kind.ERROR),
             Map.entry("cross_dimension_disabled", Kind.ERROR),
             Map.entry("dimension_blacklisted", Kind.ERROR),
+            Map.entry("private_link", Kind.ERROR),
+            Map.entry("mount_blocked", Kind.ERROR),
+            Map.entry("hub_inactive", Kind.ERROR),
+            Map.entry("hub_full", Kind.ERROR),
+            Map.entry("hub_to_hub", Kind.ERROR),
+            Map.entry("hub_waystone", Kind.ERROR),
+            Map.entry("hub_need_pass", Kind.ERROR),
+            Map.entry("hub_no_mount", Kind.ERROR),
+            Map.entry("hub_disabled", Kind.ERROR),
+            Map.entry("hub_link_unavailable", Kind.ERROR),
+            Map.entry("hub_center_mode", Kind.ERROR),
+            Map.entry("hub_pass_other", Kind.ERROR),
+            Map.entry("hub_pass_limit", Kind.ERROR),
+            Map.entry("hub_passes_disabled", Kind.ERROR),
+            Map.entry("hub_connected", Kind.SUCCESS),
+            Map.entry("hub_pass_created", Kind.SUCCESS),
+            Map.entry("hub_already_connected", Kind.INFO),
+            Map.entry("hub_empty", Kind.INFO),
+            Map.entry("hub_stand_on", Kind.INFO),
+            Map.entry("hub_pass_removed", Kind.INFO),
+            Map.entry("hub_pass_revoked", Kind.INFO),
             Map.entry("cooldown", Kind.WAIT),
             Map.entry("linked", Kind.SUCCESS),
             Map.entry("named", Kind.SUCCESS),
@@ -66,7 +87,9 @@ public final class TeleportMessages {
             Map.entry("not_linked", Kind.INFO),
             Map.entry("no_pending_block", Kind.INFO),
             Map.entry("passive_enabled", Kind.INFO),
-            Map.entry("passive_disabled", Kind.INFO)
+            Map.entry("passive_disabled", Kind.INFO),
+            Map.entry("private_enabled", Kind.INFO),
+            Map.entry("private_disabled", Kind.INFO)
     );
 
     private static final ResourceLocation ICON_FONT =

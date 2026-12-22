@@ -41,6 +41,10 @@ public class ModConfig {
         public final ModConfigSpec.BooleanValue crossDimension;
         public final ModConfigSpec.ConfigValue<List<? extends String>> dimensionBlacklist;
         public final ModConfigSpec.IntValue crossDimensionXpCost;
+        public final ModConfigSpec.BooleanValue teleportMounts;
+        public final ModConfigSpec.BooleanValue hubs;
+        public final ModConfigSpec.IntValue hubSelectionDelay;
+        public final ModConfigSpec.BooleanValue hubPasses;
 
         private Settings() {
             ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
@@ -97,6 +101,29 @@ public class ModConfig {
                     .comment("Extra experience POINTS charged for a teleport between dimensions, on top of the distance cost.",
                             "0 = no extra cost. Creative and spectator players are never charged.")
                     .defineInRange("cross_dimension_xp_cost", 0, 0, 200);
+
+            // === Транспорт и поводки (2.3) ===
+            teleportMounts = builder
+                    .comment("Teleport the mount you ride (horse, pig, camel, boat...) and the animals on your leads together with you.",
+                            "Other players are never taken along. Ender pearl teleports always take only the player.")
+                    .define("teleport_mounts", true);
+
+            // === Хабы (2.3) ===
+            hubs = builder
+                    .comment("Allow hubs: a Teleport Block in the center of a 7x7x7 crying obsidian frame becomes the center of a network of up to 6 linked blocks.",
+                            "While this is off, hubs stop working, but their links are kept.")
+                    .define("hubs", true);
+
+            // Тики, а не секунды: диапазон 5-60 показывается ползунком
+            hubSelectionDelay = builder
+                    .comment("How long a player has to stand on a hub before the link choice opens, in ticks (20 ticks = 1 second).")
+                    .defineInRange("hub_selection_delay", 20, 5, 60);
+
+            hubPasses = builder
+                    .comment("Allow hub passes. The hub owner Shift+right-clicks the hub with any item to turn it into a pass.",
+                            "Once a hub has issued a pass, only players with the pass in their hotbar can teleport into it and use it.",
+                            "While this is off, no pass is needed and new passes can't be made.")
+                    .define("hub_passes", true);
 
             spec = builder.build();
         }
